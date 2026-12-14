@@ -1,0 +1,66 @@
+name: OpenAB loopback smoke
+on:
+  push:
+    branches: [openab-public-smoke-20261214]
+    paths: ['.github/workflows/openab-private-smoke.yml']
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify OpenAB round trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          server_pid=
+          trap 'if [ -n "$server_pid" ]; then kill "$server_pid" 2>/dev/null || true; fi; rm -rf "$d"' EXIT
+          cd "$d"
+          curl -q --proto '=https' -fsSL --max-time 35 -o openab.tgz https://github.com/openabdev/openab-sb/releases/download/v0.7.1/openab-sb-0.7.1-linux-amd64.tar.gz
+          printf '%s  %s\n' 866919945689a3200ea640ed83968763a0732a8b532f87bf185e114206b29607 openab.tgz | sha256sum -c -
+          tar -xzf openab.tgz
+          bin=$(find . -type f -name openab-sb -print -quit)
+          test -n "$bin"
+          export ROOM_TOKEN=$(openssl rand -hex 32)
+          client_token=$(openssl rand -hex 32)
+          room_hash=$(printf %s "$ROOM_TOKEN" | sha256sum | cut -d ' ' -f1)
+          client_hash=$(printf %s "$client_token" | sha256sum | cut -d ' ' -f1)
+          cat >room.toml <<EOF
+          listen = "127.0.0.1:8790"
+          [[chat_room]]
+          name = "smoke"
+          secret_sha256 = "sha256:$room_hash"
+          [[client]]
+          name = "smoke"
+          token_sha256 = "sha256:$client_hash"
+          rooms = ["smoke"]
+          EOF
+          "$bin" check -c room.toml
+          "$bin" serve -c room.toml > server.log 2>&1 &
+          server_pid=$!
+          for i in $(seq 1 30); do curl -q -fsS http://127.0.0.1:8790/healthz > /dev/null 2>&1 && break; sleep 0.2; done
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, secrets
+          base = "http://127.0.0.1:8790"
+          room = "/room/smoke/messages"
+          def call(path, data=None, auth=True):
+              headers = {"Content-Type": "application/json"}
+              if auth: headers["Authorization"] = "Bearer " + os.environ["ROOM_TOKEN"]
+              with urllib.request.urlopen(urllib.request.Request(base+path, data=None if data is None else json.dumps(data).encode(), headers=headers), timeout=5) as r:
+                  return json.load(r)
+          try:
+              call(room, auth=False)
+          except urllib.error.HTTPError as e:
+              assert e.code == 401, e.code
+          else:
+              raise AssertionError("unauthenticated read was accepted")
+          nonce = secrets.token_hex(8)
+          a = call(room, {"from":"a","to":"b","type":"test","body":nonce})["id"]
+          received = call(room+"?after=0")["messages"]
+          assert any(m["id"]==a and m["body"]==nonce and m["from"]=="a" and m["to"]=="b" for m in received)
+          b = call(room, {"from":"b","to":"a","type":"ack","body":"ack:"+nonce})["id"]
+          received = call(room+"?after="+str(a))["messages"]
+          assert any(m["id"]==b and m["body"]=="ack:"+nonce and m["from"]=="b" and m["to"]=="a" for m in received)
+          print("PASS: denied unauthenticated read; synthetic A→B→A receipt verified; no models called")
+          PY
